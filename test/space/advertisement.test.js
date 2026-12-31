@@ -21,7 +21,8 @@ const SRC = process.env.ADV_SPACE_SRC ?? '../../src';
 const { createTransport, GitHttp } = await import(`${SRC}/client.js`);
 const { discover } = await import(`${SRC}/discover.js`);
 const { lsRefs } = await import(`${SRC}/lsrefs.js`);
-import { pktInit, pktStep } from '../../src/pktline.js';
+import { pushWithOptions } from '../../src/push.js';
+import { pkt, pktInit, pktStep } from '../../src/pktline.js';
 import { Tracer } from '../../src/otel.js';
 import { td } from '../../src/bytes.js';
 import { unwrap, unwrapAsync } from '../unwrap.js';
@@ -378,3 +379,20 @@ test('SPACE.md carries the generated advertisement block (node scripts/space-md.
 });
 // the observed counts the block states are the cells the observed tests above ran
 test('every observed cell ran', () => { assert.deepEqual(observed, S.observedCounts()); });
+
+test.each([
+  [false, 'report-status-v2'],
+  [true, 'report-status'],
+])('receive-only refuses missing report support before POST (reportV2=%s)', async (reportV2, offered) => {
+  const methods = [];
+  const t = stubTransport(method => {
+    methods.push(method);
+    const line = unwrap(pkt(`${FX.main} refs/heads/main\0atomic ${offered}\n`));
+    return { contentType: 'application/x-git-receive-pack-advertisement', body: Buffer.concat([Buffer.from('001f# service=git-receive-pack\n0000'), line, Buffer.from('0000')]) };
+  });
+  const result = await pushWithOptions(t, { ref: 'refs/heads/main', oldOid: FX.main, newOid: FX.other, atomic: true, requireReport: true, reportV2 });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'unsupported');
+  assert.equal(result.error.message, `server does not advertise ${reportV2 ? 'report-status-v2' : 'report-status'}`);
+  assert.deepEqual(methods, ['get']);
+});

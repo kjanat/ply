@@ -258,3 +258,23 @@ test('bundle sizes stay within scripts/bundle-baseline.json', async () => {
   const failed = results.filter(r => !r.ok);
   assert.deepEqual(failed.map(r => r.message), [], 'raise a baseline only by hand, with Ratchet-Change: scripts/bundle-baseline.json: <reason>');
 });
+
+test.each(['index', 'client', 'push'])('createPushWithOptions(null) from %s excludes the history reader', async entry => {
+  const out = await build({
+    stdin: { contents: `import { createPushWithOptions } from './src/${entry}.ts'; export const send = createPushWithOptions(null)`, resolveDir: process.cwd() },
+    bundle: true, format: 'esm', minify: true, write: false, metafile: true,
+  });
+  const files = retained(out).filter(([, bytes]) => bytes > 0).map(([file]) => file);
+  assert.ok(files.includes('push.js'));
+  for (const file of ['fetch.js', 'lsrefs.js', 'packresolve.js', 'packstream.js', 'inflatestream.js']) {
+    assert.ok(!files.includes(file), `${file} leaked into the push bundle`);
+  }
+});
+
+test('default pushWithOptions retains the history reader', async () => {
+  const out = await build({
+    stdin: { contents: "export { pushWithOptions } from './src/index.ts'", resolveDir: process.cwd() },
+    bundle: true, format: 'esm', minify: true, write: false, metafile: true,
+  });
+  assert.ok(retained(out).some(([file, bytes]) => file === 'fetch.js' && bytes > 0));
+});

@@ -35,7 +35,7 @@ export { fetchBody, v2Init, v2Step, v2Attrs, packStream, fetchObject, spInit, sp
 export { fetchPack, fetchPackFiltered, packAttrs } from './fetchpack.js';
 export { negotiate } from './negotiate.js';
 export { ZERO_OID, pushBody, classifyReport, decideOutcome, push } from './push.js';
-export { receiveCaps, capsProblem, checkPushCaps, pushWithOptions, pushPack } from './receivecaps.js';
+export { receiveCaps, capsProblem, checkPushCaps, createPushWithOptions, pushWithOptions, resolveAmbiguousByTip, pushPack } from './receivecaps.js';
 export { discover, parseCapabilitiesV2, capLookup } from './discover.js';
 
 // lsRefs options. unborn: ask for the unborn HEAD (an empty repository's `HEAD -> refs/heads/main`), as git's clone does:
@@ -83,7 +83,7 @@ export class GitHttp {
   public fetchObject(opts: ObjectWant): Answer<FetchedObject> { return fetchObject(this.t, opts); }
   public fetchPack(opts: FetchOpts, extra: FetchPackExtra = {}): Answer<FetchPackResult> { return fetchPack(this.t, opts, extra); }
   public negotiate(opts: NegotiateOpts, extra: Pick<FetchPackExtra, 'external' | 'resolve'> = {}): Answer<NegotiateResult> { return negotiate(this.t, opts, extra); }
-  // pushWithOptions reads the advertisement only when the push asks for atomic or push options
+  // pushWithOptions reads the advertisement for atomic, push options or a required report
   public push(opts: PushOpts): Answer<PushOk> { return pushWithOptions(this.t, opts); }
   public pushPack(opts: CheckedPackPushOptions): Answer<PushOk> { return pushPack(this.t, opts); }
   public receiveCaps(): Answer<Set<string>> { return receiveCaps(this.t); }

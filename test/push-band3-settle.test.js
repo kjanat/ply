@@ -21,7 +21,9 @@ import { test, beforeAll as before, afterAll as after } from 'vitest';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { git, tmpRoot, makeBareRepo, startGitServer, commitFiles, initRepo } from './server.js';
-import { push, ZERO_OID } from '../src/push.js';
+import { pushWithOptions as rootPush } from '../src/index.js';
+import { pushWithOptions as clientPush } from '../src/client.js';
+import { createPushWithOptions, push, pushWithOptions, ZERO_OID } from '../src/push.js';
 import { createTransport } from '../src/http.js';
 import { hashObject, TYPE } from '../src/objects.js';
 import { commitChanges } from '../src/changes.js';
@@ -506,4 +508,31 @@ test('verifyPushed: a read-back push already made is the verification, and nothi
   const t = { get limits() { throw new Error('no request may be made'); } };
   const seen = await verifyPushed(t, { set: a => Object.assign(attrs, a) }, { prefix: 'git.x', ref: MAIN, expected: 'a'.repeat(40) }, 'b'.repeat(40));
   assert.deepEqual([seen, attrs], [{ ok: true, value: 'b'.repeat(40) }, { 'git.x.verify.ref': 'b'.repeat(40) }]);
+});
+
+test('all pushWithOptions exports share one implementation', () => {
+  assert.equal(rootPush, pushWithOptions);
+  assert.equal(clientPush, pushWithOptions);
+});
+
+test.each([
+  ['default at tip', rootPush, false, ['ls-refs']],
+  ['default after another writer advances the tip', rootPush, true, ['ls-refs', 'fetch']],
+  ['explicitly disabled', createPushWithOptions(null), false, []],
+])('pushWithOptions after empty band 3: %s', async (_, send, advance, reads) => {
+  const r = repo();
+  const { oid, objects } = carried(r.tree, [r.base]);
+  let tip = oid;
+  const { seen, fetchImpl } = fault({ apply: true, then: () => {
+    if (advance) { tip = r.commit([oid]); r.set(tip); }
+  } });
+  const t = unwrap(createTransport(r.url, { fetchImpl }));
+  const options = { ref: MAIN, oldOid: r.base, newOid: oid, objects, atomic: true };
+  const result = await send(t, options);
+  assert.equal(r.tip(), tip);
+  assert.equal(seen.pushes, 1);
+  assert.deepEqual(seen.reads, reads);
+  assert.equal(result.ok, reads.length > 0);
+  if (result.ok) assert.equal(result.value.readBack, tip);
+  else assert.equal(result.error.code, 'ambiguous');
 });

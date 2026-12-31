@@ -19,6 +19,7 @@ import type { CheckedLimits, LimitsInput } from './limits.js';
 // oxlint-disable-next-line import/max-dependencies -- the push path: framing, pack writer, transport, limits, validation, the parsed brands, Result
 import { validatePushRef, validateWire } from './validate.js';
 import type { WireField } from './validate.js';
+import { checkedPush, type CheckedPushOptions } from './advertise.js';
 
 /* oxlint-disable no-magic-numbers -- span tails and the short-oid display width are diagnostics, not wire-format facts */
 const SHORT_OID = 8;
@@ -93,7 +94,7 @@ const parseSideband = (payload: Uint8Array): { readonly band: number; readonly b
 // What send-pack.c send_pack() checks against the advertisement before it sends a byte, as a value: the `atomic` and
 // `push-options` a push may ask for. receive-pack ignores an `atomic` it did not advertise (the refs land one by one)
 // and reads unadvertised option lines as the pack, so the request builder takes these only from a CheckedCaps, which
-// only receivecaps.ts checkPushCaps makes (from the server's advertisement). The brand is a type: nothing at run time.
+// only advertise.ts checkPushCaps makes (from the server's advertisement). The brand is a type: nothing at run time.
 declare const CHECKED: unique symbol;
 export type CheckedCaps = { readonly atomic: boolean; readonly pushOptions: readonly string[]; readonly [CHECKED]: true };
 
@@ -914,7 +915,7 @@ async function settleByTip(t: PushTransport, plan: PushPlan, cmd: PushCommand, s
   return { resolved: reach === 'absent' ? 'cas_conflict' : 'unknown', tip: seen };
 }
 // The push as the read-back names it; null leaves it ambiguous. An Ok carries the tip that was read (PushResult.readBack).
-async function resolveAmbiguousByTip(t: PushTransport, span: Span, plan: PushPlan, ambiguous: PlyError): Promise<Result<{ readonly report: PushReport; readonly readBack: string }, PlyError> | null> {
+export async function resolveAmbiguousByTip(t: PushTransport, span: Span, plan: PushPlan, ambiguous: PlyError): Promise<Result<{ readonly report: PushReport; readonly readBack: string }, PlyError> | null> {
   if (plan.commands.length !== 1) return null;
   const [cmd] = plan.commands;
   if (cmd.newOid === ZERO_OID) return null;
@@ -943,7 +944,9 @@ async function resolveAmbiguousByTip(t: PushTransport, span: Span, plan: PushPla
   return assertNever(settled);
 }
 
+type ResolveTip = typeof resolveAmbiguousByTip | null;
 type FinishPush = {
+  readonly resolveTip: ResolveTip;
   readonly t: PushTransport;
   readonly span: Span;
   readonly plan: PushPlan;
@@ -964,8 +967,8 @@ function isEmptyBand3Ambiguous(e: PlyError): boolean {
 async function finishPush(ctx: FinishPush, res: Result<PushReport | null, PlyError>): Promise<Result<PushResult, PlyError>> {
   const { t, span, plan, packBytes, entries, hookOutput } = ctx;
   if (res.ok) return ok({ report: res.value, packBytes, entries, hookOutput, readBack: null });
-  if (!isEmptyBand3Ambiguous(res.error)) return res;
-  const resolved = await resolveAmbiguousByTip(t, span, plan, res.error);
+  if (ctx.resolveTip === null || !isEmptyBand3Ambiguous(res.error)) return res;
+  const resolved = await ctx.resolveTip(t, span, plan, res.error);
   if (resolved === null) return res;
   if (resolved.ok) return ok({ ...resolved.value, packBytes, entries, hookOutput });
   return resolved;
@@ -994,7 +997,7 @@ async function decide(base: FinishPush, r: Read, cut: PlyError | null): Promise<
 }
 
 // The send, inside the span: measure the pack, refuse an oversized one before the first byte, send, read, decide.
-async function send(t: PushTransport, plan: PushPlan, span: Span): Promise<Result<PushResult, PlyError>> {
+async function send(t: PushTransport, plan: PushPlan, span: Span, resolveTip: ResolveTip): Promise<Result<PushResult, PlyError>> {
   // each object once (oncePerObject), here and not in planPush: under the span, where an entry that cannot be read is
   // the push's 'protocol' error as it is when the pack writer reads it
   const packed = plan.needPack ? await measurePack(oncePerObject(plan.objects)) : null;
@@ -1024,7 +1027,7 @@ async function send(t: PushTransport, plan: PushPlan, span: Span): Promise<Resul
   // pass 2 refused to finish the pack: whatever the server answered (workerd ends an errored body as if it were whole),
   // it was not sent the pack that was measured
   const cut = streamed === null ? null : streamed.failure();
-  return decide({ t, span, plan, packBytes, entries, hookOutput: '' }, r, cut);
+  return decide({ t, span, plan, resolveTip, packBytes, entries, hookOutput: '' }, r, cut);
 }
 
 // The request under its span (push and pushPackChecked, below, are the entries).
@@ -1041,12 +1044,31 @@ async function receivePack<T>(t: PushTransport, plan: PushPlan, run: (span: Span
 // The effect. A refusal before the request (planPush) is an Err with no span; everything after is under the span, whose
 // error is the PlyError the Result carries.
 // oxlint-disable-next-line typescript/promise-function-async -- receivePack's promise, returned as is
-export function push(t: PushTransport, opts: PushOptions): Promise<Result<PushResult, PlyError>> {
+function runPush(t: PushTransport, opts: PushOptions, resolveTip: ResolveTip): Promise<Result<PushResult, PlyError>> {
   const plan = planPush(opts, t.limits);
   if (!plan.ok) return Promise.resolve(plan);
   // oxlint-disable-next-line typescript/promise-function-async -- send's promise, returned as is
-  return receivePack(t, plan.value, span => send(t, plan.value, span));
+  return receivePack(t, plan.value, span => send(t, plan.value, span, resolveTip));
 }
+
+// Keep the history reader reachable only from callers that want tip settlement.
+// oxlint-disable-next-line typescript/promise-function-async -- pass through runPush's promise
+export function push(t: PushTransport, opts: PushOptions): Promise<Result<PushResult, PlyError>> {
+  return runPush(t, opts, resolveAmbiguousByTip);
+}
+
+type PushWithOptions = (t: PushTransport, options: CheckedPushOptions) => Promise<Result<PushResult, PlyError>>;
+
+/** Pass null to leave ambiguous results to the caller and omit the history reader. */
+export function createPushWithOptions(recover: ResolveTip): PushWithOptions {
+  return async function pushWithOptions(t, options) {
+    const checked = await checkedPush(t, options);
+    return checked.ok ? runPush(t, checked.value, recover) : checked;
+  };
+}
+
+/** Recover ambiguous empty band 3 responses by checking the remote tip. */
+export const pushWithOptions: PushWithOptions = /* @__PURE__ */ createPushWithOptions(resolveAmbiguousByTip);
 
 // ---- a pack the caller already has (#234) ----
 // `pack` is a complete pack: header, entries, trailer. It is read once and never retried. A refusal here leaves it
@@ -1105,7 +1127,7 @@ async function sendSource(t: PushTransport, p: PackPushPlan, span: Span): Promis
   const packBytes = body.sent();
   const requestBytes = prefix.value.length + packBytes;
   span.set({ 'git.push.pack.bytes': packBytes, 'git.request.bytes': requestBytes, 'http.request.body.size': requestBytes });
-  return { sent: 'yes', result: await decide({ t, span, plan, packBytes, entries: [], hookOutput: '' }, r, cut) };
+  return { sent: 'yes', result: await decide({ t, span, plan, resolveTip: resolveAmbiguousByTip, packBytes, entries: [], hookOutput: '' }, r, cut) };
 }
 // The effect, for `checked` caps (pushPack in receivecaps.ts reads them from the advertisement), with whether the
 // request was sent. The span is push's: its error is the Err the outcome carries; a raise (a transport the caller handed
@@ -1121,4 +1143,3 @@ export async function pushPackChecked(t: PushTransport, opts: PackPushOptions): 
   });
   return r.ok ? r.value : { sent: 'yes', result: r };
 }
-
